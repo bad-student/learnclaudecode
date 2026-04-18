@@ -1,0 +1,31 @@
+{
+  "name": "learn-claude-code",
+  "version": "1.0.0",
+  "description": "Harness Engineering for Real Agents - TypeScript Implementation",
+  "type": "module",
+  "scripts": {
+    "s01": "npx tsx agents/s01_agent_loop.ts",
+    "s02": "npx tsx agents/s02_tool_use.ts",
+    "s03": "npx tsx agents/s03_todo_write.ts",
+    "s04": "npx tsx agents/s04_subagent.ts",
+    "s05": "npx tsx agents/s05_skill_loading.ts",
+    "s06": "npx tsx agents/s06_context_compact.ts",
+    "s07": "npx tsx agents/s07_task_system.ts",
+    "s08": "npx tsx agents/s08_background_tasks.ts",
+    "s09": "npx tsx agents/s09_agent_teams.ts",
+    "s10": "npx tsx agents/s10_team_protocols.ts",
+    "s11": "npx tsx agents/s11_autonomous_agents.ts",
+    "s12": "npx tsx agents/s12_worktree_task_isolation.ts",
+    "s_full": "npx tsx agents/s_full.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "dotenv": "^16.4.7",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}
