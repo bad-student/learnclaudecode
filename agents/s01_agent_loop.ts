@@ -24,8 +24,6 @@
  */
 
 import * as child_process from "child_process";
-import * as path from "path";
-import * as fs from "fs";
 import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 
@@ -39,7 +37,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 const WORKDIR = process.cwd();
 
 const SYSTEM = `You are a coding agent at ${WORKDIR}. Use bash to solve tasks. Act, don't explain.`;
@@ -78,10 +81,10 @@ function runBash(command: string): string {
 
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
-  while (true) {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn++) {
     const response = await client.messages.create({
-      model: MODEL,
+      model: MODEL_ID,
       system: SYSTEM,
       messages,
       tools: TOOLS,
@@ -116,8 +119,13 @@ async function main() {
     output: process.stdout,
   });
 
+  let closed = false;
+  rl.on("close", () => { closed = true; });
   const prompt = (q: string): Promise<string> =>
-    new Promise((res) => rl.question(q, (a) => res(a)));
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms01 >> \x1b[0m");

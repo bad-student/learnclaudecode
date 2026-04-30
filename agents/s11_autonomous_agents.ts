@@ -27,7 +27,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 const TEAM_DIR = path.join(WORKDIR, ".team");
 const INBOX_DIR = path.join(TEAM_DIR, "inbox");
 const TASKS_DIR = path.join(WORKDIR, ".tasks");
@@ -85,14 +90,31 @@ function scanUnclaimedTasks(): Record<string, any>[] {
 function claimTask(taskId: number, owner: string): string {
   const p = path.join(TASKS_DIR, `task_${taskId}.json`);
   if (!fs.existsSync(p)) return `Error: Task ${taskId} not found`;
-  const task = JSON.parse(fs.readFileSync(p, "utf-8"));
-  if (task.owner) return `Error: Task ${taskId} has already been claimed by ${task.owner}`;
-  if (task.status !== "pending") return `Error: Task ${taskId} cannot be claimed because its status is '${task.status}'`;
-  if (task.blockedBy && task.blockedBy.length) return `Error: Task ${taskId} is blocked by other task(s)`;
-  task.owner = owner;
-  task.status = "in_progress";
-  fs.writeFileSync(p, JSON.stringify(task, null, 2));
-  return `Claimed task #${taskId} for ${owner}`;
+  try {
+    const lockPath = p + ".lock";
+    const start = Date.now();
+    while (fs.existsSync(lockPath)) {
+      if (Date.now() - start > 5000) return `Error: Task ${taskId} lock timeout`;
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > 10000) { try { fs.unlinkSync(lockPath); } catch { /* ignore */ } break; }
+      child_process.execSync("sleep 0.1", { timeout: 200 });
+    }
+    fs.writeFileSync(lockPath, String(process.pid));
+    try {
+      const task = JSON.parse(fs.readFileSync(p, "utf-8"));
+      if (task.owner) return `Error: Task ${taskId} has already been claimed by ${task.owner}`;
+      if (task.status !== "pending") return `Error: Task ${taskId} cannot be claimed because its status is '${task.status}'`;
+      if (task.blockedBy && task.blockedBy.length) return `Error: Task ${taskId} is blocked by other task(s)`;
+      task.owner = owner;
+      task.status = "in_progress";
+      fs.writeFileSync(p, JSON.stringify(task, null, 2));
+      return `Claimed task #${taskId} for ${owner}`;
+    } finally {
+      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  } catch (e: any) {
+    return `Error: ${e.message}`;
+  }
 }
 
 function makeIdentityBlock(name: string, role: string, teamName: string): Anthropic.Messages.MessageParam {
@@ -147,7 +169,7 @@ class TeammateManager {
           messages.push({ role: "user", content: JSON.stringify(msg) });
         }
         let response: Anthropic.Messages.Message;
-        try { response = await client.messages.create({ model: MODEL, system: sysPrompt, messages, tools, max_tokens: 8000 }); }
+        try { response = await client.messages.create({ model: MODEL_ID, system: sysPrompt, messages, tools, max_tokens: 8000 }); }
         catch { this._setStatus(name, "idle"); return; }
         messages.push({ role: "assistant", content: response.content });
         if (response.stop_reason !== "tool_use") break;
@@ -249,7 +271,17 @@ class TeammateManager {
 
 const TEAM = new TeammateManager(TEAM_DIR);
 
-function _safePath(p: string): string { const r = path.resolve(WORKDIR, p); if (!r.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`); return r; }
+function _safePath(p: string): string {
+  const resolved = path.resolve(WORKDIR, p);
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWorkdir = fs.realpathSync(WORKDIR);
+    if (!real.startsWith(realWorkdir)) throw new Error(`Path escapes workspace: ${p}`);
+  } catch (e: any) {
+    if (e.message.includes("escapes workspace")) throw e;
+  }
+  return resolved;
+}
 function _runBash(command: string): string {
   const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
@@ -324,11 +356,11 @@ const TOOLS: Anthropic.Messages.Tool[] = [
 
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
-  while (true) {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn++) {
     const inbox = BUS.readInbox("lead");
     if (inbox.length) messages.push({ role: "user", content: `<inbox>${JSON.stringify(inbox, null, 2)}</inbox>` });
-    const response = await client.messages.create({ model: MODEL, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
+    const response = await client.messages.create({ model: MODEL_ID, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
     messages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") return;
     const results: Anthropic.Messages.ToolResultBlockParam[] = [];
@@ -350,7 +382,13 @@ async function main() {
   const history: MessageParam[] = [];
   const readline = await import("readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = (q: string): Promise<string> => new Promise((res) => rl.question(q, (a: string) => res(a)));
+  let closed = false;
+  rl.on("close", () => { closed = true; });
+  const prompt = (q: string): Promise<string> =>
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a: string) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms11 >> \x1b[0m");

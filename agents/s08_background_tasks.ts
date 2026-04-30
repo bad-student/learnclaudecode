@@ -26,7 +26,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 
 const SYSTEM = `You are a coding agent at ${WORKDIR}. Use background_run for long-running commands.`;
 
@@ -52,29 +57,24 @@ class BackgroundManager {
     this.tasks[taskId] = { status: "running", result: null, command };
 
     const self = this;
-    (async () => {
-      try {
-        const r = child_process.execSync(command, {
-          cwd: WORKDIR, encoding: "utf-8", timeout: 300_000,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        const output = r.trim().slice(0, 50000) || "(no output)";
-        self.tasks[taskId].status = "completed";
-        self.tasks[taskId].result = output;
-        self.notificationQueue.push({
-          task_id: taskId, status: "completed",
-          command: command.slice(0, 80), result: output.slice(0, 500),
-        });
-      } catch (e: any) {
-        const output = e.killed ? "Error: Timeout (300s)" : ((e.stdout || "") + (e.stderr || "")).trim().slice(0, 50000) || `Error: ${e.message}`;
+    child_process.exec(command, { cwd: WORKDIR, timeout: 300_000 }, (err, stdout, stderr) => {
+      if (err?.killed) {
+        self.tasks[taskId].status = "error";
+        self.tasks[taskId].result = "Error: Timeout (300s)";
+      } else if (err) {
+        const output = ((stdout || "") + (stderr || "")).trim().slice(0, 50000) || `Error: ${err.message}`;
         self.tasks[taskId].status = "error";
         self.tasks[taskId].result = output;
-        self.notificationQueue.push({
-          task_id: taskId, status: "error",
-          command: command.slice(0, 80), result: output.slice(0, 500),
-        });
+      } else {
+        const output = (stdout || "").trim().slice(0, 50000) || "(no output)";
+        self.tasks[taskId].status = "completed";
+        self.tasks[taskId].result = output;
       }
-    })();
+      self.notificationQueue.push({
+        task_id: taskId, status: self.tasks[taskId].status!,
+        command: command.slice(0, 80), result: (self.tasks[taskId].result || "").slice(0, 500),
+      });
+    });
 
     return `Background task ${taskId} started: ${command.slice(0, 80)}`;
   }
@@ -102,10 +102,15 @@ const BG = new BackgroundManager();
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
-  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWorkdir = fs.realpathSync(WORKDIR);
+    if (!real.startsWith(realWorkdir)) throw new Error(`Path escapes workspace: ${p}`);
+  } catch (e: any) {
+    if (e.message.includes("escapes workspace")) throw e;
+  }
   return resolved;
 }
-
 function runBash(command: string): string {
   const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
@@ -169,15 +174,15 @@ const TOOLS: Anthropic.Messages.Tool[] = [
 
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
-  while (true) {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn++) {
     const notifs = BG.drainNotifications();
     if (notifs.length && messages.length) {
       const notifText = notifs.map((n) => `[bg:${n.task_id}] ${n.status}: ${n.result}`).join("\n");
       messages.push({ role: "user", content: `<background-results>\n${notifText}\n</background-results>` });
     }
     const response = await client.messages.create({
-      model: MODEL, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000,
+      model: MODEL_ID, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000,
     });
     messages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") return;
@@ -205,7 +210,13 @@ async function main() {
   const history: MessageParam[] = [];
   const readline = await import("readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = (q: string): Promise<string> => new Promise((res) => rl.question(q, (a: string) => res(a)));
+  let closed = false;
+  rl.on("close", () => { closed = true; });
+  const prompt = (q: string): Promise<string> =>
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a: string) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms08 >> \x1b[0m");

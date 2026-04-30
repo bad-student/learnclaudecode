@@ -26,7 +26,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 const TEAM_DIR = path.join(WORKDIR, ".team");
 const INBOX_DIR = path.join(TEAM_DIR, "inbox");
 
@@ -117,7 +122,7 @@ class TeammateManager {
       if (shouldExit) break;
       let response: Anthropic.Messages.Message;
       try {
-        response = await client.messages.create({ model: MODEL, system: sysPrompt, messages, tools, max_tokens: 8000 });
+        response = await client.messages.create({ model: MODEL_ID, system: sysPrompt, messages, tools, max_tokens: 8000 });
       } catch { break; }
       messages.push({ role: "assistant", content: response.content });
       if (response.stop_reason !== "tool_use") break;
@@ -189,7 +194,13 @@ const TEAM = new TeammateManager(TEAM_DIR);
 
 function _safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
-  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWorkdir = fs.realpathSync(WORKDIR);
+    if (!real.startsWith(realWorkdir)) throw new Error(`Path escapes workspace: ${p}`);
+  } catch (e: any) {
+    if (e.message.includes("escapes workspace")) throw e;
+  }
   return resolved;
 }
 function _runBash(command: string): string {
@@ -262,7 +273,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   read_inbox: () => JSON.stringify(BUS.readInbox("lead"), null, 2),
   broadcast: (kw) => BUS.broadcast("lead", kw.content, TEAM.memberNames()),
   shutdown_request: (kw) => handleShutdownRequest(kw.teammate),
-  shutdown_response: (kw) => checkShutdownStatus(kw.request_id || ""),
+  shutdown_status: (kw) => checkShutdownStatus(kw.request_id || ""),
   plan_approval: (kw) => handlePlanReview(kw.request_id, kw.approve, kw.feedback || ""),
 };
 
@@ -277,17 +288,17 @@ const TOOLS: Anthropic.Messages.Tool[] = [
   { name: "read_inbox", description: "Read and drain the lead's inbox.", input_schema: { type: "object" as const, properties: {} } },
   { name: "broadcast", description: "Send a message to all teammates.", input_schema: { type: "object" as const, properties: { content: { type: "string" } }, required: ["content"] } },
   { name: "shutdown_request", description: "Request a teammate to shut down gracefully.", input_schema: { type: "object" as const, properties: { teammate: { type: "string" } }, required: ["teammate"] } },
-  { name: "shutdown_response", description: "Check the status of a shutdown request by request_id.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" } }, required: ["request_id"] } },
+  { name: "shutdown_status", description: "Check the status of a shutdown request by request_id.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "plan_approval", description: "Approve or reject a teammate's plan.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" }, approve: { type: "boolean" }, feedback: { type: "string" } }, required: ["request_id", "approve"] } },
 ];
 
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
-  while (true) {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn++) {
     const inbox = BUS.readInbox("lead");
     if (inbox.length) messages.push({ role: "user", content: `<inbox>${JSON.stringify(inbox, null, 2)}</inbox>` });
-    const response = await client.messages.create({ model: MODEL, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
+    const response = await client.messages.create({ model: MODEL_ID, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
     messages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") return;
     const results: Anthropic.Messages.ToolResultBlockParam[] = [];
@@ -309,7 +320,13 @@ async function main() {
   const history: MessageParam[] = [];
   const readline = await import("readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = (q: string): Promise<string> => new Promise((res) => rl.question(q, (a: string) => res(a)));
+  let closed = false;
+  rl.on("close", () => { closed = true; });
+  const prompt = (q: string): Promise<string> =>
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a: string) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms10 >> \x1b[0m");

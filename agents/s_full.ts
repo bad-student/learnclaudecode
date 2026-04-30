@@ -27,7 +27,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 
 const TEAM_DIR = path.join(WORKDIR, ".team");
 const INBOX_DIR = path.join(TEAM_DIR, "inbox");
@@ -43,10 +48,15 @@ const VALID_MSG_TYPES = new Set(["message", "broadcast", "shutdown_request", "sh
 // === SECTION: base_tools ===
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
-  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWorkdir = fs.realpathSync(WORKDIR);
+    if (!real.startsWith(realWorkdir)) throw new Error(`Path escapes workspace: ${p}`);
+  } catch (e: any) {
+    if (e.message.includes("escapes workspace")) throw e;
+  }
   return resolved;
 }
-
 function runBash(command: string): string {
   const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
@@ -151,7 +161,7 @@ async function runSubagent(prompt: string, agentType = "Explore"): Promise<strin
   const subMsgs: Anthropic.Messages.MessageParam[] = [{ role: "user", content: prompt }];
   let resp: Anthropic.Messages.Message | null = null;
   for (let i = 0; i < 30; i++) {
-    resp = await client.messages.create({ model: MODEL, messages: subMsgs, tools: subTools, max_tokens: 8000 });
+    resp = await client.messages.create({ model: MODEL_ID, messages: subMsgs, tools: subTools, max_tokens: 8000 });
     subMsgs.push({ role: "assistant", content: resp.content });
     if (resp.stop_reason !== "tool_use") break;
     const results: Anthropic.Messages.ToolResultBlockParam[] = [];
@@ -235,7 +245,7 @@ async function autoCompact(messages: any[]): Promise<any[]> {
   ws.end();
   const convText = JSON.stringify(messages).slice(-80000);
   const resp = await client.messages.create({
-    model: MODEL,
+    model: MODEL_ID,
     messages: [{ role: "user", content: `Summarize for continuity:\n${convText}` }],
     max_tokens: 2000,
   });
@@ -438,7 +448,7 @@ class TeammateManager {
           messages.push({ role: "user", content: JSON.stringify(msg) });
         }
         let response: Anthropic.Messages.Message;
-        try { response = await client.messages.create({ model: MODEL, system: sysPrompt, messages, tools, max_tokens: 8000 }); }
+        try { response = await client.messages.create({ model: MODEL_ID, system: sysPrompt, messages, tools, max_tokens: 8000 }); }
         catch { this._setStatus(name, "shutdown"); return; }
         messages.push({ role: "assistant", content: response.content });
         if (response.stop_reason !== "tool_use") break;
@@ -541,7 +551,7 @@ function handlePlanReview(requestId: string, approve: boolean, feedback = ""): s
 }
 
 // === SECTION: tool_dispatch (s02) ===
-type ToolHandler = (input: Record<string, any>) => string;
+type ToolHandler = (input: Record<string, any>) => string | Promise<string>;
 
 const TOOL_HANDLERS: Record<string, ToolHandler> = {
   bash: (kw) => runBash(kw.command),
@@ -549,7 +559,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   write_file: (kw) => runWrite(kw.path, kw.content),
   edit_file: (kw) => runEdit(kw.path, kw.old_text, kw.new_text),
   TodoWrite: (kw) => TODO.update(kw.items),
-  task: (kw) => { void runSubagent(kw.prompt, kw.agent_type || "Explore"); return "Subagent spawned (async)"; },
+  task: async (kw) => await runSubagent(kw.prompt, kw.agent_type || "Explore"),
   load_skill: (kw) => SKILLS.load(kw.name),
   compress: () => "Compressing...",
   background_run: (kw) => BG.run(kw.command, kw.timeout || 120),
@@ -598,9 +608,9 @@ const TOOLS: Anthropic.Messages.Tool[] = [
 // === SECTION: agent_loop ===
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
   let roundsWithoutTodo = 0;
-  while (true) {
+  for (let turn = 0; turn < maxTurns; turn++) {
     microcompact(messages);
     if (estimateTokens(messages) > TOKEN_THRESHOLD) {
       console.log("[auto-compact triggered]");
@@ -616,7 +626,7 @@ async function agentLoop(messages: MessageParam[]): Promise<void> {
     const inbox = BUS.readInbox("lead");
     if (inbox.length) messages.push({ role: "user", content: `<inbox>${JSON.stringify(inbox, null, 2)}</inbox>` });
 
-    const response = await client.messages.create({ model: MODEL, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
+    const response = await client.messages.create({ model: MODEL_ID, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000 });
     messages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") return;
 
@@ -628,7 +638,7 @@ async function agentLoop(messages: MessageParam[]): Promise<void> {
         if (block.name === "compress") manualCompress = true;
         const handler = TOOL_HANDLERS[block.name];
         let output: string;
-        try { output = handler ? handler(block.input as Record<string, any>) : `Unknown tool: ${block.name}`; }
+        try { output = handler ? await handler(block.input as Record<string, any>) : `Unknown tool: ${block.name}`; }
         catch (e: any) { output = `Error: ${e.message}`; }
         console.log(`> ${block.name}:`); console.log(output.slice(0, 200));
         results.push({ type: "tool_result", tool_use_id: block.id, content: output });
@@ -655,7 +665,13 @@ async function main() {
   const history: MessageParam[] = [];
   const readline = await import("readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = (q: string): Promise<string> => new Promise((res) => rl.question(q, (a: string) => res(a)));
+  let closed = false;
+  rl.on("close", () => { closed = true; });
+  const prompt = (q: string): Promise<string> =>
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a: string) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms_full >> \x1b[0m");

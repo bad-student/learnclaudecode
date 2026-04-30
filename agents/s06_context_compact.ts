@@ -27,7 +27,12 @@ const client = new Anthropic({
   baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
-const MODEL = process.env.MODEL_ID!;
+const MODEL = process.env.MODEL_ID;
+if (!MODEL) {
+  console.error("Error: MODEL_ID not set. Copy .env.example to .env and configure it.");
+  process.exit(1);
+}
+const MODEL_ID: string = MODEL;
 
 const SYSTEM = `You are a coding agent at ${WORKDIR}. Use tools to solve tasks.`;
 
@@ -78,16 +83,13 @@ function microCompact(messages: any[]): void {
 async function autoCompact(messages: any[]): Promise<any[]> {
   fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
   const transcriptPath = path.join(TRANSCRIPT_DIR, `transcript_${Math.floor(Date.now() / 1000)}.jsonl`);
-  const ws = fs.createWriteStream(transcriptPath);
-  for (const msg of messages) {
-    ws.write(JSON.stringify(msg) + "\n");
-  }
-  ws.end();
+  const lines = messages.map((msg) => JSON.stringify(msg)).join("\n") + "\n";
+  fs.writeFileSync(transcriptPath, lines);
   console.log(`[transcript saved: ${transcriptPath}]`);
 
   const conversationText = JSON.stringify(messages).slice(-80000);
   const response = await client.messages.create({
-    model: MODEL,
+    model: MODEL_ID,
     messages: [{ role: "user", content: "Summarize this conversation for continuity. Include: 1) What was accomplished, 2) Current state, 3) Key decisions made. Be concise but preserve critical details.\n\n" + conversationText }],
     max_tokens: 2000,
   });
@@ -99,10 +101,15 @@ async function autoCompact(messages: any[]): Promise<any[]> {
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
-  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
+  try {
+    const real = fs.realpathSync(resolved);
+    const realWorkdir = fs.realpathSync(WORKDIR);
+    if (!real.startsWith(realWorkdir)) throw new Error(`Path escapes workspace: ${p}`);
+  } catch (e: any) {
+    if (e.message.includes("escapes workspace")) throw e;
+  }
   return resolved;
 }
-
 function runBash(command: string): string {
   const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
@@ -164,8 +171,8 @@ const TOOLS: Anthropic.Messages.Tool[] = [
 
 type MessageParam = Anthropic.Messages.MessageParam;
 
-async function agentLoop(messages: MessageParam[]): Promise<void> {
-  while (true) {
+async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn++) {
     microCompact(messages);
     if (estimateTokens(messages) > THRESHOLD) {
       console.log("[auto_compact triggered]");
@@ -174,7 +181,7 @@ async function agentLoop(messages: MessageParam[]): Promise<void> {
       messages.push(...compacted);
     }
     const response = await client.messages.create({
-      model: MODEL, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000,
+      model: MODEL_ID, system: SYSTEM, messages, tools: TOOLS, max_tokens: 8000,
     });
     messages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") return;
@@ -213,7 +220,13 @@ async function main() {
   const history: MessageParam[] = [];
   const readline = await import("readline");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const prompt = (q: string): Promise<string> => new Promise((res) => rl.question(q, (a: string) => res(a)));
+  let closed = false;
+  rl.on("close", () => { closed = true; });
+  const prompt = (q: string): Promise<string> =>
+    new Promise((res) => {
+      if (closed) { res(""); return; }
+      rl.question(q, (a: string) => res(a));
+    });
 
   while (true) {
     const query = await prompt("\x1b[36ms06 >> \x1b[0m");
