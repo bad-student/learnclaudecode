@@ -46,6 +46,16 @@ const REPO_ROOT = detectRepoRoot(WORKDIR) || WORKDIR;
 
 const SYSTEM = `You are a coding agent at ${WORKDIR}. Use task + worktree tools for multi-task work. For parallel or risky changes: create tasks, allocate worktree lanes, run commands in those lanes, then choose keep/remove for closeout. Use worktree_events when you need lifecycle visibility.`;
 
+type WorktreeEventType =
+  | "worktree.create.before"
+  | "worktree.create.after"
+  | "worktree.create.failed"
+  | "worktree.remove.before"
+  | "worktree.remove.after"
+  | "worktree.remove.failed"
+  | "worktree.keep"
+  | "task.completed";
+
 class EventBus {
   path: string;
   constructor(eventLogPath: string) {
@@ -53,7 +63,7 @@ class EventBus {
     fs.mkdirSync(path.dirname(eventLogPath), { recursive: true });
     if (!fs.existsSync(eventLogPath)) fs.writeFileSync(eventLogPath, "");
   }
-  emit(event: string, task?: Record<string, any>, worktree?: Record<string, any>, error?: string): void {
+  emit(event: WorktreeEventType, task?: Record<string, any>, worktree?: Record<string, any>, error?: string): void {
     const payload: Record<string, any> = { event, ts: Date.now() / 1000, task: task || {}, worktree: worktree || {} };
     if (error) payload.error = error;
     fs.appendFileSync(this.path, JSON.stringify(payload) + "\n");
@@ -238,6 +248,9 @@ class WorktreeManager {
 
     const wtPath = path.join(this.dir, name);
     const branch = `wt/${name}`;
+    if (fs.existsSync(wtPath)) {
+      throw new Error(`Worktree path already exists: ${wtPath}. Remove it manually or choose a different name.`);
+    }
     this.events.emit("worktree.create.before",
       taskId !== undefined ? { id: taskId } : {},
       { name, base_ref: baseRef });
@@ -330,9 +343,7 @@ class WorktreeManager {
       }
 
       const idx = this._loadIndex();
-      for (const item of idx.worktrees) {
-        if (item.name === name) { item.status = "removed"; item.removed_at = Date.now() / 1000; }
-      }
+      idx.worktrees = idx.worktrees.filter((item) => item.name !== name);
       this._saveIndex(idx);
       this.events.emit("worktree.remove.after",
         wt.task_id !== null ? { id: wt.task_id } : {},
@@ -366,6 +377,7 @@ const WORKTREES = new WorktreeManager(REPO_ROOT, TASKS, EVENTS);
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);

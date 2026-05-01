@@ -37,6 +37,7 @@ const SUBAGENT_SYSTEM = `You are a coding subagent at ${WORKDIR}. Complete the g
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);
@@ -103,12 +104,22 @@ const CHILD_TOOLS: Anthropic.Messages.Tool[] = [
   { name: "edit_file", description: "Replace exact text in file.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } },
 ];
 
-async function runSubagent(prompt: string): Promise<string> {
+async function runSubagent(prompt: string, agentType = "Explore"): Promise<string> {
+  const subTools: Anthropic.Messages.Tool[] = [
+    { name: "bash", description: "Run a shell command.", input_schema: { type: "object" as const, properties: { command: { type: "string" } }, required: ["command"] } },
+    { name: "read_file", description: "Read file contents.", input_schema: { type: "object" as const, properties: { path: { type: "string" } }, required: ["path"] } },
+  ];
+  if (agentType !== "Explore") {
+    subTools.push(
+      { name: "write_file", description: "Write content to file.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
+      { name: "edit_file", description: "Replace exact text in file.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } },
+    );
+  }
   const subMessages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: prompt }];
   let response: Anthropic.Messages.Message | null = null;
   for (let i = 0; i < 30; i++) {
     response = await client.messages.create({
-      model: MODEL_ID, system: SUBAGENT_SYSTEM, messages: subMessages, tools: CHILD_TOOLS, max_tokens: 8000,
+      model: MODEL_ID, system: SUBAGENT_SYSTEM, messages: subMessages, tools: subTools, max_tokens: 8000,
     });
     subMessages.push({ role: "assistant", content: response.content });
     if (response.stop_reason !== "tool_use") break;
@@ -129,7 +140,7 @@ async function runSubagent(prompt: string): Promise<string> {
 
 const PARENT_TOOLS: Anthropic.Messages.Tool[] = [
   ...CHILD_TOOLS,
-  { name: "task", description: "Spawn a subagent with fresh context. It shares the filesystem but not conversation history.", input_schema: { type: "object" as const, properties: { prompt: { type: "string" }, description: { type: "string", description: "Short description of the task" } }, required: ["prompt"] } },
+  { name: "task", description: "Spawn a subagent with fresh context. It shares the filesystem but not conversation history.", input_schema: { type: "object" as const, properties: { prompt: { type: "string" }, description: { type: "string", description: "Short description of the task" }, agent_type: { type: "string", enum: ["Explore", "Code"], description: "Explore = read-only, Code = read+write (default: Explore)" } }, required: ["prompt"] } },
 ];
 
 type MessageParam = Anthropic.Messages.MessageParam;
@@ -150,8 +161,9 @@ async function agentLoop(messages: MessageParam[], maxTurns = 50): Promise<void>
           const input = block.input as Record<string, any>;
           const desc = input.description || "subtask";
           const prompt = input.prompt || "";
+          const agentType = input.agent_type || "Explore";
           console.log(`> task (${desc}): ${prompt.slice(0, 80)}`);
-          output = await runSubagent(prompt);
+          output = await runSubagent(prompt, agentType);
         } else {
           const handler = TOOL_HANDLERS[block.name];
           output = handler ? handler(block.input as Record<string, any>) : `Unknown tool: ${block.name}`;

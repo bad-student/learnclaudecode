@@ -36,6 +36,7 @@ const SYSTEM = `You are a coding agent at ${WORKDIR}. Use tools to solve tasks. 
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);

@@ -48,6 +48,7 @@ const VALID_MSG_TYPES = new Set(["message", "broadcast", "shutdown_request", "sh
 // === SECTION: base_tools ===
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);
@@ -154,7 +155,7 @@ async function runSubagent(prompt: string, agentType = "Explore"): Promise<strin
   }
   const subHandlers: Record<string, (kw: Record<string, any>) => string> = {
     bash: (kw) => runBash(kw.command),
-    read_file: (kw) => runRead(kw.path),
+    read_file: (kw) => runRead(kw.path, kw.limit),
     write_file: (kw) => runWrite(kw.path, kw.content),
     edit_file: (kw) => runEdit(kw.path, kw.old_text, kw.new_text),
   };
@@ -330,18 +331,20 @@ class BackgroundManager {
     const tid = randomUUID().slice(0, 8);
     this.tasks[tid] = { status: "running", command, result: null };
     const self = this;
-    (async () => {
-      try {
-        const r = child_process.execSync(command, { cwd: WORKDIR, encoding: "utf-8", timeout: timeout * 1000, stdio: ["pipe", "pipe", "pipe"] });
-        const output = r.trim().slice(0, 50000) || "(no output)";
-        self.tasks[tid].status = "completed"; self.tasks[tid].result = output;
-        self.notifications.push({ task_id: tid, status: "completed", result: output.slice(0, 500) });
-      } catch (e: any) {
-        const output = e.killed ? "Error: Timeout" : ((e.stdout || "") + (e.stderr || "")).trim().slice(0, 50000) || `Error: ${e.message}`;
+    child_process.exec(command, { cwd: WORKDIR, timeout: timeout * 1000 }, (err, stdout, stderr) => {
+      if (err?.killed) {
+        self.tasks[tid].status = "error"; self.tasks[tid].result = "Error: Timeout";
+        self.notifications.push({ task_id: tid, status: "error", result: "Error: Timeout" });
+      } else if (err) {
+        const output = ((stdout || "") + (stderr || "")).trim().slice(0, 50000) || `Error: ${err.message}`;
         self.tasks[tid].status = "error"; self.tasks[tid].result = output;
         self.notifications.push({ task_id: tid, status: "error", result: output.slice(0, 500) });
+      } else {
+        const output = (stdout || "").trim().slice(0, 50000) || "(no output)";
+        self.tasks[tid].status = "completed"; self.tasks[tid].result = output;
+        self.notifications.push({ task_id: tid, status: "completed", result: output.slice(0, 500) });
       }
-    })();
+    });
     return `Background task ${tid} started: ${command.slice(0, 80)}`;
   }
 
@@ -463,7 +466,7 @@ class TeammateManager {
             else if (block.name === "send_message") { output = this.bus.send(name, (block.input as any).to, (block.input as any).content); }
             else {
               const dispatch: Record<string, (kw: Record<string, any>) => string> = {
-                bash: (kw) => runBash(kw.command), read_file: (kw) => runRead(kw.path),
+                bash: (kw) => runBash(kw.command), read_file: (kw) => runRead(kw.path, kw.limit),
                 write_file: (kw) => runWrite(kw.path, kw.content), edit_file: (kw) => runEdit(kw.path, kw.old_text, kw.new_text),
               };
               output = (dispatch[block.name] || (() => "Unknown"))(block.input as Record<string, any>);

@@ -37,29 +37,30 @@ Use the todo tool to plan multi-step tasks. Mark in_progress before starting, co
 Prefer tools over prose.`;
 
 interface TodoItem {
-  id: string;
-  text: string;
+  content: string;
   status: "pending" | "in_progress" | "completed";
+  activeForm: string;
 }
 
 class TodoManager {
   items: TodoItem[] = [];
 
-  update(items: { id?: string; text?: string; status?: string }[]): string {
+  update(items: { content?: string; status?: string; activeForm?: string }[]): string {
     if (items.length > 20) throw new Error("Max 20 todos allowed");
     const validated: TodoItem[] = [];
     let inProgressCount = 0;
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      const text = String(item.text || "").trim();
+      const content = String(item.content || "").trim();
       const status = String(item.status || "pending").toLowerCase() as TodoItem["status"];
-      const id = String(item.id || String(i + 1));
-      if (!text) throw new Error(`Item ${id}: text required`);
+      const activeForm = String(item.activeForm || "").trim();
+      if (!content) throw new Error(`Item ${i}: content required`);
       if (!["pending", "in_progress", "completed"].includes(status)) {
-        throw new Error(`Item ${id}: invalid status '${status}'`);
+        throw new Error(`Item ${i}: invalid status '${status}'`);
       }
+      if (!activeForm) throw new Error(`Item ${i}: activeForm required`);
       if (status === "in_progress") inProgressCount++;
-      validated.push({ id, text, status });
+      validated.push({ content, status, activeForm });
     }
     if (inProgressCount > 1) throw new Error("Only one task can be in_progress at a time");
     this.items = validated;
@@ -71,7 +72,8 @@ class TodoManager {
     const lines: string[] = [];
     for (const item of this.items) {
       const marker: Record<string, string> = { pending: "[ ]", in_progress: "[>]", completed: "[x]" };
-      lines.push(`${marker[item.status] || "[?]"} #${item.id}: ${item.text}`);
+      const suffix = item.status === "in_progress" ? ` <- ${item.activeForm}` : "";
+      lines.push(`${marker[item.status] || "[?]"} ${item.content}${suffix}`);
     }
     const done = this.items.filter((t) => t.status === "completed").length;
     lines.push(`\n(${done}/${this.items.length} completed)`);
@@ -83,6 +85,7 @@ const TODO = new TodoManager();
 
 function safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);
@@ -148,7 +151,7 @@ const TOOLS: Anthropic.Messages.Tool[] = [
   { name: "read_file", description: "Read file contents.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, limit: { type: "integer" } }, required: ["path"] } },
   { name: "write_file", description: "Write content to file.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
   { name: "edit_file", description: "Replace exact text in file.", input_schema: { type: "object" as const, properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } },
-  { name: "todo", description: "Update task list. Track progress on multi-step tasks.", input_schema: { type: "object" as const, properties: { items: { type: "array", items: { type: "object", properties: { id: { type: "string" }, text: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "completed"] } }, required: ["id", "text", "status"] } } }, required: ["items"] } },
+  { name: "todo", description: "Update task list. Track progress on multi-step tasks.", input_schema: { type: "object" as const, properties: { items: { type: "array", items: { type: "object", properties: { content: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "completed"] }, activeForm: { type: "string", description: "Short description of what is currently being done (required when status is in_progress)" } }, required: ["content", "status", "activeForm"] } } }, required: ["items"] } },
 ];
 
 type MessageParam = Anthropic.Messages.MessageParam;

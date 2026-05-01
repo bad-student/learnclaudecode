@@ -144,7 +144,7 @@ class TeammateManager {
 
   private _exec(sender: string, toolName: string, args: Record<string, any>): string {
     if (toolName === "bash") return _runBash(args.command);
-    if (toolName === "read_file") return _runRead(args.path);
+    if (toolName === "read_file") return _runRead(args.path, args.limit);
     if (toolName === "write_file") return _runWrite(args.path, args.content);
     if (toolName === "edit_file") return _runEdit(args.path, args.old_text, args.new_text);
     if (toolName === "send_message") return BUS.send(sender, args.to, args.content, args.msg_type || "message");
@@ -194,6 +194,7 @@ const TEAM = new TeammateManager(TEAM_DIR);
 
 function _safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);
@@ -204,7 +205,7 @@ function _safePath(p: string): string {
   return resolved;
 }
 function _runBash(command: string): string {
-  const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot"];
+  const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
   try {
     const r = child_process.execSync(command, { cwd: WORKDIR, encoding: "utf-8", timeout: 120_000, stdio: ["pipe", "pipe", "pipe"] });

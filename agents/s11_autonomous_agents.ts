@@ -224,7 +224,7 @@ class TeammateManager {
 
   private _exec(sender: string, toolName: string, args: Record<string, any>): string {
     if (toolName === "bash") return _runBash(args.command);
-    if (toolName === "read_file") return _runRead(args.path);
+    if (toolName === "read_file") return _runRead(args.path, args.limit);
     if (toolName === "write_file") return _runWrite(args.path, args.content);
     if (toolName === "edit_file") return _runEdit(args.path, args.old_text, args.new_text);
     if (toolName === "send_message") return BUS.send(sender, args.to, args.content, args.msg_type || "message");
@@ -273,6 +273,7 @@ const TEAM = new TeammateManager(TEAM_DIR);
 
 function _safePath(p: string): string {
   const resolved = path.resolve(WORKDIR, p);
+  if (!resolved.startsWith(WORKDIR)) throw new Error(`Path escapes workspace: ${p}`);
   try {
     const real = fs.realpathSync(resolved);
     const realWorkdir = fs.realpathSync(WORKDIR);
@@ -283,7 +284,7 @@ function _safePath(p: string): string {
   return resolved;
 }
 function _runBash(command: string): string {
-  const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot"];
+  const dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"];
   if (dangerous.some((d) => command.includes(d))) return "Error: Dangerous command blocked";
   try { const r = child_process.execSync(command, { cwd: WORKDIR, encoding: "utf-8", timeout: 120_000, stdio: ["pipe", "pipe", "pipe"] }); return r.trim().slice(0, 50000) || "(no output)"; }
   catch (e: any) { const out = ((e.stdout || "") + (e.stderr || "")).trim(); if (e.killed) return "Error: Timeout (120s)"; return out.slice(0, 50000) || `Error: ${e.message}`; }
@@ -331,7 +332,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   read_inbox: () => JSON.stringify(BUS.readInbox("lead"), null, 2),
   broadcast: (kw) => BUS.broadcast("lead", kw.content, TEAM.memberNames()),
   shutdown_request: (kw) => handleShutdownRequest(kw.teammate),
-  shutdown_response: (kw) => checkShutdownStatus(kw.request_id || ""),
+  shutdown_status: (kw) => checkShutdownStatus(kw.request_id || ""),
   plan_approval: (kw) => handlePlanReview(kw.request_id, kw.approve, kw.feedback || ""),
   idle: () => "Lead does not idle.",
   claim_task: (kw) => claimTask(kw.task_id, "lead"),
@@ -348,7 +349,7 @@ const TOOLS: Anthropic.Messages.Tool[] = [
   { name: "read_inbox", description: "Read and drain the lead's inbox.", input_schema: { type: "object" as const, properties: {} } },
   { name: "broadcast", description: "Send a message to all teammates.", input_schema: { type: "object" as const, properties: { content: { type: "string" } }, required: ["content"] } },
   { name: "shutdown_request", description: "Request a teammate to shut down.", input_schema: { type: "object" as const, properties: { teammate: { type: "string" } }, required: ["teammate"] } },
-  { name: "shutdown_response", description: "Check shutdown request status.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" } }, required: ["request_id"] } },
+  { name: "shutdown_status", description: "Check shutdown request status.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "plan_approval", description: "Approve or reject a teammate's plan.", input_schema: { type: "object" as const, properties: { request_id: { type: "string" }, approve: { type: "boolean" }, feedback: { type: "string" } }, required: ["request_id", "approve"] } },
   { name: "idle", description: "Enter idle state (for lead -- rarely used).", input_schema: { type: "object" as const, properties: {} } },
   { name: "claim_task", description: "Claim a task from the board by ID.", input_schema: { type: "object" as const, properties: { task_id: { type: "integer" } }, required: ["task_id"] } },
